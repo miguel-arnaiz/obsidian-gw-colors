@@ -144,9 +144,9 @@ Sin esto nada aparece. Es lo mínimo para verlo en Obsidian.
 
 > **Nota:** Self-hosted LiveSync no sincroniza la carpeta oculta `.obsidian`, así que el móvil no recibía el plugin. BRAT resuelve la distribución multi-dispositivo sin depender de eso.
 
-### 🟡 Fase 2 — Experiencia de escritura
-- [ ] `EditorSuggest` con el disparador `/color:` y búsqueda difusa + muestra en vivo.
-- [ ] Render también en Live Preview (extensión de CodeMirror).
+### ✅ Fase 2 — Experiencia de escritura (COMPLETADA — v0.2.0)
+- [x] Render también en Live Preview (extensión de CodeMirror). Muestra el swatch mientras editas y revela el texto crudo al poner el cursor encima.
+- [x] `EditorSuggest` con el disparador `/color:` y búsqueda difusa + muestra en vivo; al elegir inserta `` `gw:Nombre` ``.
 
 ### 🟢 Fase 3 — Recetas de pintura (el diferenciador)
 - [ ] Bloque `gw-recipe` que renderiza la tira de pasos (4.2).

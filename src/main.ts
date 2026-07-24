@@ -1,14 +1,16 @@
 // main.ts
 import {
     App,
+    debounce,
     Editor,
     EditorPosition,
     EditorSuggest,
     EditorSuggestContext,
     EditorSuggestTriggerInfo,
+    ItemView,
     Menu,
     Plugin,
-    TFile,
+    WorkspaceLeaf,
 } from 'obsidian';
 import {
     Decoration,
@@ -263,6 +265,187 @@ function createSwatchElement(displayName: string, color: GWColor | null): HTMLEl
 }
 
 // ---------------------------------------------------------------------------
+// Recetas de pintura (bloque ```gw-recipe```) y extracción de colores
+// ---------------------------------------------------------------------------
+
+interface RecipeStep {
+    label: string;
+    name: string;
+}
+
+interface Recipe {
+    title: string | null;
+    steps: RecipeStep[];
+}
+
+/**
+ * Parsea el contenido de un bloque gw-recipe. Formato flexible:
+ *   Título opcional en la primera línea (sin ":")
+ *   - base: rhinox hide
+ *   - shade: nuln oil
+ *   layer: cadian fleshtone        (el guion es opcional)
+ *   kislev flesh                   (paso sin etiqueta)
+ */
+function parseRecipe(source: string): Recipe {
+    const lines = source
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+
+    let title: string | null = null;
+    const steps: RecipeStep[] = [];
+
+    for (const raw of lines) {
+        const line = raw.replace(/^[-*]\s*/, '');
+        const colon = line.indexOf(':');
+        if (colon >= 0) {
+            const label = line.slice(0, colon).trim();
+            const name = line.slice(colon + 1).trim();
+            if (name) steps.push({ label, name });
+        } else if (title === null && steps.length === 0) {
+            title = line;
+        } else {
+            steps.push({ label: '', name: line });
+        }
+    }
+
+    return { title, steps };
+}
+
+/** Renderiza una receta como una tira de pasos con flechas. */
+function renderRecipe(recipe: Recipe, container: HTMLElement) {
+    const card = container.createDiv({ cls: 'gw-recipe' });
+    if (recipe.title) card.createDiv({ cls: 'gw-recipe__title', text: recipe.title });
+
+    const strip = card.createDiv({ cls: 'gw-recipe__steps' });
+    recipe.steps.forEach((step, i) => {
+        if (i > 0) strip.createSpan({ cls: 'gw-recipe__arrow', text: '→' });
+
+        const color = lookupColor(step.name);
+        const stepEl = strip.createDiv({ cls: 'gw-recipe__step' });
+
+        const chip = stepEl.createDiv({ cls: 'gw-recipe__chip' });
+        if (color) {
+            chip.style.backgroundColor = color.hex;
+            chip.setAttribute('title', `${titleCase(step.name)}\n${RANGE_LABEL[color.range]} · ${color.hex.toUpperCase()}`);
+        } else {
+            chip.addClass('gw-recipe__chip--unknown');
+            chip.setAttribute('title', 'Color GW no reconocido');
+        }
+
+        if (step.label) stepEl.createDiv({ cls: 'gw-recipe__step-label', text: step.label });
+        stepEl.createDiv({ cls: 'gw-recipe__name', text: color ? titleCase(step.name) : step.name });
+        if (color) stepEl.createDiv({ cls: 'gw-recipe__range', text: RANGE_LABEL[color.range] });
+    });
+}
+
+/** Extrae todos los nombres de color usados en un markdown (inline + recetas). */
+function extractColorsFromMarkdown(md: string): string[] {
+    const names: string[] = [];
+
+    const inline = /`gw:([^`\n]+)`/gi;
+    let m: RegExpExecArray | null;
+    while ((m = inline.exec(md))) names.push(m[1].trim());
+
+    const blocks = /```+\s*gw-recipe\s*\n([\s\S]*?)```+/gi;
+    let b: RegExpExecArray | null;
+    while ((b = blocks.exec(md))) {
+        parseRecipe(b[1]).steps.forEach((s) => names.push(s.name));
+    }
+
+    return names;
+}
+
+// ---------------------------------------------------------------------------
+// Panel "Paleta del proyecto": vista lateral con las pinturas de la nota
+// ---------------------------------------------------------------------------
+
+const PALETTE_VIEW_TYPE = 'gw-palette-view';
+const RANGE_ORDER: GWRange[] = ['base', 'layer', 'shade', 'dry', 'contrast', 'technical'];
+
+class GWPaletteView extends ItemView {
+    constructor(leaf: WorkspaceLeaf) {
+        super(leaf);
+    }
+
+    getViewType(): string {
+        return PALETTE_VIEW_TYPE;
+    }
+
+    getDisplayText(): string {
+        return 'Paleta del proyecto';
+    }
+
+    getIcon(): string {
+        return 'palette';
+    }
+
+    async onOpen(): Promise<void> {
+        await this.render();
+    }
+
+    async render(): Promise<void> {
+        const root = this.contentEl;
+        root.empty();
+        root.addClass('gw-palette');
+        root.createEl('h4', { text: 'Paleta del proyecto', cls: 'gw-palette__title' });
+
+        const file = this.app.workspace.getActiveFile();
+        if (!file) {
+            root.createEl('p', { text: 'Abre una nota para ver sus pinturas.', cls: 'gw-palette__empty' });
+            return;
+        }
+
+        root.createEl('div', { text: file.basename, cls: 'gw-palette__file' });
+
+        const md = await this.app.vault.cachedRead(file);
+        const names = extractColorsFromMarkdown(md);
+        if (names.length === 0) {
+            root.createEl('p', { text: 'Esta nota no usa colores GW todavía.', cls: 'gw-palette__empty' });
+            return;
+        }
+
+        // Contar usos por color (normalizado).
+        const counts = new Map<string, { display: string; count: number; color: GWColor | null }>();
+        for (const name of names) {
+            const key = normalizeName(name);
+            const existing = counts.get(key);
+            if (existing) {
+                existing.count++;
+            } else {
+                counts.set(key, { display: titleCase(key), count: 1, color: lookupColor(name) });
+            }
+        }
+
+        root.createEl('div', {
+            text: `${counts.size} pintura${counts.size === 1 ? '' : 's'} · ${names.length} uso${names.length === 1 ? '' : 's'}`,
+            cls: 'gw-palette__sub',
+        });
+
+        // Agrupar por gama.
+        const groups = new Map<string, { display: string; count: number; color: GWColor | null }[]>();
+        for (const entry of counts.values()) {
+            const groupKey = entry.color ? entry.color.range : 'unknown';
+            if (!groups.has(groupKey)) groups.set(groupKey, []);
+            groups.get(groupKey)!.push(entry);
+        }
+
+        const orderedKeys = [...RANGE_ORDER.filter((r) => groups.has(r)), ...(groups.has('unknown') ? ['unknown'] : [])];
+        for (const groupKey of orderedKeys) {
+            const label = groupKey === 'unknown' ? 'No reconocidos' : RANGE_LABEL[groupKey as GWRange];
+            root.createEl('div', { text: label, cls: 'gw-palette__group-title' });
+
+            const entries = groups.get(groupKey)!.sort((a, b) => a.display.localeCompare(b.display));
+            for (const entry of entries) {
+                const row = root.createDiv({ cls: 'gw-palette__row' });
+                row.appendChild(createSwatchElement(entry.display, entry.color));
+                if (entry.count > 1) row.createSpan({ cls: 'gw-palette__count', text: `×${entry.count}` });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live Preview: extensión de CodeMirror que decora `gw:...` con el swatch
 // ---------------------------------------------------------------------------
 
@@ -437,14 +620,33 @@ export default class GWColorsPlugin extends Plugin {
         // 3) Autocompletado con /color:.
         this.registerEditorSuggest(new GWColorSuggest(this.app));
 
-        // 4) Comando: envolver la selección (o palabra) como `gw:...`.
+        // 4) Bloque de receta ```gw-recipe```.
+        this.registerMarkdownCodeBlockProcessor('gw-recipe', (source, el) => {
+            renderRecipe(parseRecipe(source), el);
+        });
+
+        // 5) Panel "Paleta del proyecto" (vista lateral).
+        this.registerView(PALETTE_VIEW_TYPE, (leaf) => new GWPaletteView(leaf));
+        this.addRibbonIcon('palette', 'Paleta del proyecto GW', () => this.activatePalette());
+        this.addCommand({
+            id: 'open-gw-palette',
+            name: 'Abrir la Paleta del proyecto',
+            callback: () => this.activatePalette(),
+        });
+
+        // Refrescar la paleta cuando cambias de nota o la editas (con rebote).
+        const refresh = debounce(() => this.refreshPalette(), 400, true);
+        this.registerEvent(this.app.workspace.on('active-leaf-change', () => refresh()));
+        this.registerEvent(this.app.workspace.on('editor-change', () => refresh()));
+
+        // 6) Comando: envolver la selección (o palabra) como `gw:...`.
         this.addCommand({
             id: 'wrap-gw-color',
             name: 'Insertar color GW (envolver selección)',
             editorCallback: (editor: Editor) => this.wrapSelectionAsColor(editor),
         });
 
-        // 5) Menú contextual del editor con la misma acción.
+        // 7) Menú contextual del editor con la misma acción.
         this.registerEvent(
             this.app.workspace.on('editor-menu', (menu: Menu, editor: Editor) => {
                 if (!editor.getSelection()) return;
@@ -460,6 +662,26 @@ export default class GWColorsPlugin extends Plugin {
 
     onunload() {
         console.log('Unloading GW Colors plugin');
+    }
+
+    /** Abre (o revela) el panel de la paleta en la barra lateral derecha. */
+    private async activatePalette() {
+        const { workspace } = this.app;
+        let leaf = workspace.getLeavesOfType(PALETTE_VIEW_TYPE)[0];
+        if (!leaf) {
+            const right = workspace.getRightLeaf(false);
+            if (!right) return;
+            leaf = right;
+            await leaf.setViewState({ type: PALETTE_VIEW_TYPE, active: true });
+        }
+        workspace.revealLeaf(leaf);
+    }
+
+    /** Re-renderiza el panel de la paleta si está abierto. */
+    private refreshPalette() {
+        for (const leaf of this.app.workspace.getLeavesOfType(PALETTE_VIEW_TYPE)) {
+            if (leaf.view instanceof GWPaletteView) leaf.view.render();
+        }
     }
 
     /** Envuelve la selección actual (o la palabra bajo el cursor) en `gw:...`. */

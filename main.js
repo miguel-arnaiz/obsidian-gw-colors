@@ -226,6 +226,135 @@ ${RANGE_LABEL[color.range]} \xB7 ${color.hex.toUpperCase()}`);
   pill.createSpan({ cls: "gw-swatch__badge", text: RANGE_LABEL[color.range] });
   return pill;
 }
+function parseRecipe(source) {
+  const lines = source.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  let title = null;
+  const steps = [];
+  for (const raw of lines) {
+    const line = raw.replace(/^[-*]\s*/, "");
+    const colon = line.indexOf(":");
+    if (colon >= 0) {
+      const label = line.slice(0, colon).trim();
+      const name = line.slice(colon + 1).trim();
+      if (name)
+        steps.push({ label, name });
+    } else if (title === null && steps.length === 0) {
+      title = line;
+    } else {
+      steps.push({ label: "", name: line });
+    }
+  }
+  return { title, steps };
+}
+function renderRecipe(recipe, container) {
+  const card = container.createDiv({ cls: "gw-recipe" });
+  if (recipe.title)
+    card.createDiv({ cls: "gw-recipe__title", text: recipe.title });
+  const strip = card.createDiv({ cls: "gw-recipe__steps" });
+  recipe.steps.forEach((step, i) => {
+    if (i > 0)
+      strip.createSpan({ cls: "gw-recipe__arrow", text: "\u2192" });
+    const color = lookupColor(step.name);
+    const stepEl = strip.createDiv({ cls: "gw-recipe__step" });
+    const chip = stepEl.createDiv({ cls: "gw-recipe__chip" });
+    if (color) {
+      chip.style.backgroundColor = color.hex;
+      chip.setAttribute("title", `${titleCase(step.name)}
+${RANGE_LABEL[color.range]} \xB7 ${color.hex.toUpperCase()}`);
+    } else {
+      chip.addClass("gw-recipe__chip--unknown");
+      chip.setAttribute("title", "Color GW no reconocido");
+    }
+    if (step.label)
+      stepEl.createDiv({ cls: "gw-recipe__step-label", text: step.label });
+    stepEl.createDiv({ cls: "gw-recipe__name", text: color ? titleCase(step.name) : step.name });
+    if (color)
+      stepEl.createDiv({ cls: "gw-recipe__range", text: RANGE_LABEL[color.range] });
+  });
+}
+function extractColorsFromMarkdown(md) {
+  const names = [];
+  const inline = /`gw:([^`\n]+)`/gi;
+  let m;
+  while (m = inline.exec(md))
+    names.push(m[1].trim());
+  const blocks = /```+\s*gw-recipe\s*\n([\s\S]*?)```+/gi;
+  let b;
+  while (b = blocks.exec(md)) {
+    parseRecipe(b[1]).steps.forEach((s) => names.push(s.name));
+  }
+  return names;
+}
+var PALETTE_VIEW_TYPE = "gw-palette-view";
+var RANGE_ORDER = ["base", "layer", "shade", "dry", "contrast", "technical"];
+var GWPaletteView = class extends import_obsidian.ItemView {
+  constructor(leaf) {
+    super(leaf);
+  }
+  getViewType() {
+    return PALETTE_VIEW_TYPE;
+  }
+  getDisplayText() {
+    return "Paleta del proyecto";
+  }
+  getIcon() {
+    return "palette";
+  }
+  async onOpen() {
+    await this.render();
+  }
+  async render() {
+    const root = this.contentEl;
+    root.empty();
+    root.addClass("gw-palette");
+    root.createEl("h4", { text: "Paleta del proyecto", cls: "gw-palette__title" });
+    const file = this.app.workspace.getActiveFile();
+    if (!file) {
+      root.createEl("p", { text: "Abre una nota para ver sus pinturas.", cls: "gw-palette__empty" });
+      return;
+    }
+    root.createEl("div", { text: file.basename, cls: "gw-palette__file" });
+    const md = await this.app.vault.cachedRead(file);
+    const names = extractColorsFromMarkdown(md);
+    if (names.length === 0) {
+      root.createEl("p", { text: "Esta nota no usa colores GW todav\xEDa.", cls: "gw-palette__empty" });
+      return;
+    }
+    const counts = /* @__PURE__ */ new Map();
+    for (const name of names) {
+      const key = normalizeName(name);
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count++;
+      } else {
+        counts.set(key, { display: titleCase(key), count: 1, color: lookupColor(name) });
+      }
+    }
+    root.createEl("div", {
+      text: `${counts.size} pintura${counts.size === 1 ? "" : "s"} \xB7 ${names.length} uso${names.length === 1 ? "" : "s"}`,
+      cls: "gw-palette__sub"
+    });
+    const groups = /* @__PURE__ */ new Map();
+    for (const entry of counts.values()) {
+      const groupKey = entry.color ? entry.color.range : "unknown";
+      if (!groups.has(groupKey))
+        groups.set(groupKey, []);
+      groups.get(groupKey).push(entry);
+    }
+    const orderedKeys = [...RANGE_ORDER.filter((r) => groups.has(r)), ...groups.has("unknown") ? ["unknown"] : []];
+    for (const groupKey of orderedKeys) {
+      const label = groupKey === "unknown" ? "No reconocidos" : RANGE_LABEL[groupKey];
+      root.createEl("div", { text: label, cls: "gw-palette__group-title" });
+      const entries = groups.get(groupKey).sort((a, b) => a.display.localeCompare(b.display));
+      for (const entry of entries) {
+        const row = root.createDiv({ cls: "gw-palette__row" });
+        row.appendChild(createSwatchElement(entry.display, entry.color));
+        if (entry.count > 1)
+          row.createSpan({ cls: "gw-palette__count", text: `\xD7${entry.count}` });
+      }
+    }
+  }
+};
 var SwatchWidget = class extends import_view.WidgetType {
   constructor(displayName, color) {
     super();
@@ -351,6 +480,19 @@ var GWColorsPlugin = class extends import_obsidian.Plugin {
     this.registerMarkdownPostProcessor((element) => this.processInlineCode(element));
     this.registerEditorExtension(gwLivePreviewExtension);
     this.registerEditorSuggest(new GWColorSuggest(this.app));
+    this.registerMarkdownCodeBlockProcessor("gw-recipe", (source, el) => {
+      renderRecipe(parseRecipe(source), el);
+    });
+    this.registerView(PALETTE_VIEW_TYPE, (leaf) => new GWPaletteView(leaf));
+    this.addRibbonIcon("palette", "Paleta del proyecto GW", () => this.activatePalette());
+    this.addCommand({
+      id: "open-gw-palette",
+      name: "Abrir la Paleta del proyecto",
+      callback: () => this.activatePalette()
+    });
+    const refresh = (0, import_obsidian.debounce)(() => this.refreshPalette(), 400, true);
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => refresh()));
+    this.registerEvent(this.app.workspace.on("editor-change", () => refresh()));
     this.addCommand({
       id: "wrap-gw-color",
       name: "Insertar color GW (envolver selecci\xF3n)",
@@ -368,6 +510,26 @@ var GWColorsPlugin = class extends import_obsidian.Plugin {
   }
   onunload() {
     console.log("Unloading GW Colors plugin");
+  }
+  /** Abre (o revela) el panel de la paleta en la barra lateral derecha. */
+  async activatePalette() {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(PALETTE_VIEW_TYPE)[0];
+    if (!leaf) {
+      const right = workspace.getRightLeaf(false);
+      if (!right)
+        return;
+      leaf = right;
+      await leaf.setViewState({ type: PALETTE_VIEW_TYPE, active: true });
+    }
+    workspace.revealLeaf(leaf);
+  }
+  /** Re-renderiza el panel de la paleta si está abierto. */
+  refreshPalette() {
+    for (const leaf of this.app.workspace.getLeavesOfType(PALETTE_VIEW_TYPE)) {
+      if (leaf.view instanceof GWPaletteView)
+        leaf.view.render();
+    }
   }
   /** Envuelve la selección actual (o la palabra bajo el cursor) en `gw:...`. */
   wrapSelectionAsColor(editor) {
