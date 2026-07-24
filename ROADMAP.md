@@ -136,8 +136,16 @@ Sin esto nada aparece. Es lo mínimo para verlo en Obsidian.
 
 > **Estado a 24-jul-2026:** beta funcionando en modo Lectura. Solo renderiza en Lectura, no en Live Preview (eso es Fase 2).
 
+### ✅ Hito de distribución — GitHub + BRAT (COMPLETADO)
+- [x] Repositorio en GitHub: **https://github.com/miguel-arnaiz/obsidian-gw-colors**
+- [x] Release `0.1.0` con `main.js` + `manifest.json` + `styles.css` como assets.
+- [x] Instalación por **BRAT** verificada en iPhone (y válida también en escritorio).
+- [x] Ciclo de actualización: `npm run build` → nueva release → *Check for updates* en BRAT.
+
+> **Nota:** Self-hosted LiveSync no sincroniza la carpeta oculta `.obsidian`, así que el móvil no recibía el plugin. BRAT resuelve la distribución multi-dispositivo sin depender de eso.
+
 ### 🟡 Fase 2 — Experiencia de escritura
-- [ ] `EditorSuggest` con el disparador `/color:` o `gw:` y búsqueda difusa + muestra en vivo.
+- [ ] `EditorSuggest` con el disparador `/color:` y búsqueda difusa + muestra en vivo.
 - [ ] Render también en Live Preview (extensión de CodeMirror).
 
 ### 🟢 Fase 3 — Recetas de pintura (el diferenciador)

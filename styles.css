@@ -65,3 +65,14 @@
 	background-color: var(--text-error);
 	color: var(--text-on-accent, #fff);
 }
+
+/* Lista de sugerencias del autocompletado /color: */
+.gw-suggest {
+	display: flex;
+	align-items: center;
+	padding: 3px 2px;
+}
+
+.gw-suggest .gw-swatch {
+	font-size: 1em;
+}

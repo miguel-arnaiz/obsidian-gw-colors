@@ -1,5 +1,25 @@
 // main.ts
-import { Plugin, Editor, Menu } from 'obsidian';
+import {
+    App,
+    Editor,
+    EditorPosition,
+    EditorSuggest,
+    EditorSuggestContext,
+    EditorSuggestTriggerInfo,
+    Menu,
+    Plugin,
+    TFile,
+} from 'obsidian';
+import {
+    Decoration,
+    DecorationSet,
+    EditorView,
+    ViewPlugin,
+    ViewUpdate,
+    WidgetType,
+} from '@codemirror/view';
+import { RangeSetBuilder } from '@codemirror/state';
+import { syntaxTree } from '@codemirror/language';
 
 // ---------------------------------------------------------------------------
 // Base de datos de colores de Games Workshop
@@ -159,8 +179,10 @@ function buildColorDatabase(): Record<string, GWColor> {
 
 const GW_COLORS: Record<string, GWColor> = buildColorDatabase();
 
-// Prefijo que dispara el render. Se admite en minúsculas/mayúsculas.
+// Prefijo que dispara el render en la nota. Se admite en cualquier caja.
 const GW_PREFIX = 'gw:';
+// Disparador del autocompletado mientras escribes.
+const SUGGEST_TRIGGER = '/color:';
 
 // ---------------------------------------------------------------------------
 // Utilidades
@@ -169,6 +191,16 @@ const GW_PREFIX = 'gw:';
 /** Normaliza un nombre de color para buscarlo en la base de datos. */
 function normalizeName(raw: string): string {
     return raw.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/** Pone en mayúscula la inicial de cada palabra, para mostrar bonito. */
+function titleCase(name: string): string {
+    return name.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/** Busca un color por nombre (tolerante a mayúsculas/espacios). */
+function lookupColor(rawName: string): GWColor | null {
+    return GW_COLORS[normalizeName(rawName)] ?? null;
 }
 
 /** Convierte un hex (#rgb o #rrggbb) en {r,g,b}. */
@@ -204,6 +236,191 @@ function contrastText(hex: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Render del swatch (compartido por: modo Lectura, Live Preview y sugerencias)
+// ---------------------------------------------------------------------------
+
+function createSwatchElement(displayName: string, color: GWColor | null): HTMLElement {
+    if (!color) {
+        const unknown = createSpan({ cls: 'gw-swatch gw-swatch--unknown' });
+        unknown.setAttribute('title', 'Color GW no reconocido. Revisa el nombre.');
+        unknown.createSpan({ cls: 'gw-swatch__chip' });
+        unknown.createSpan({ cls: 'gw-swatch__name', text: displayName || '¿?' });
+        unknown.createSpan({ cls: 'gw-swatch__badge', text: '?' });
+        return unknown;
+    }
+
+    const textColor = contrastText(color.hex);
+    const pill = createSpan({ cls: 'gw-swatch' });
+    pill.style.setProperty('--gw-color', color.hex);
+    pill.style.setProperty('--gw-text', textColor);
+    pill.setAttribute('title', `${displayName.toUpperCase()}\n${RANGE_LABEL[color.range]} · ${color.hex.toUpperCase()}`);
+    pill.dataset.range = color.range;
+
+    pill.createSpan({ cls: 'gw-swatch__chip' });
+    pill.createSpan({ cls: 'gw-swatch__name', text: displayName });
+    pill.createSpan({ cls: 'gw-swatch__badge', text: RANGE_LABEL[color.range] });
+    return pill;
+}
+
+// ---------------------------------------------------------------------------
+// Live Preview: extensión de CodeMirror que decora `gw:...` con el swatch
+// ---------------------------------------------------------------------------
+
+class SwatchWidget extends WidgetType {
+    constructor(readonly displayName: string, readonly color: GWColor | null) {
+        super();
+    }
+
+    eq(other: SwatchWidget): boolean {
+        return (
+            other.displayName === this.displayName &&
+            other.color?.hex === this.color?.hex &&
+            other.color?.range === this.color?.range
+        );
+    }
+
+    toDOM(): HTMLElement {
+        return createSwatchElement(this.displayName, this.color);
+    }
+
+    ignoreEvent(): boolean {
+        return false;
+    }
+}
+
+const INLINE_GW_RE = /`(gw:[^`\n]+)`/gi;
+
+function buildLivePreviewDecorations(view: EditorView): DecorationSet {
+    const builder = new RangeSetBuilder<Decoration>();
+    const selection = view.state.selection;
+
+    for (const { from, to } of view.visibleRanges) {
+        const text = view.state.doc.sliceString(from, to);
+        let match: RegExpExecArray | null;
+        INLINE_GW_RE.lastIndex = 0;
+        while ((match = INLINE_GW_RE.exec(text))) {
+            const start = from + match.index;
+            const end = start + match[0].length;
+
+            // Confirmar que es inline code de verdad (no un bloque de código).
+            let isInlineCode = false;
+            syntaxTree(view.state).iterate({
+                from: start + 1,
+                to: start + 2,
+                enter: (node) => {
+                    if (node.type.name.includes('inline-code')) isInlineCode = true;
+                },
+            });
+            if (!isInlineCode) continue;
+
+            // Si el cursor/selección toca el fragmento, mostramos el texto crudo
+            // para poder editarlo.
+            const cursorInside = selection.ranges.some((r) => r.from <= end && r.to >= start);
+            if (cursorInside) continue;
+
+            const rawName = match[1].slice(GW_PREFIX.length).trim();
+            const color = lookupColor(rawName);
+            builder.add(start, end, Decoration.replace({ widget: new SwatchWidget(rawName, color) }));
+        }
+    }
+
+    return builder.finish();
+}
+
+const gwLivePreviewExtension = ViewPlugin.fromClass(
+    class {
+        decorations: DecorationSet;
+
+        constructor(view: EditorView) {
+            this.decorations = buildLivePreviewDecorations(view);
+        }
+
+        update(update: ViewUpdate) {
+            if (update.docChanged || update.viewportChanged || update.selectionSet) {
+                this.decorations = buildLivePreviewDecorations(update.view);
+            }
+        }
+    },
+    { decorations: (v) => v.decorations }
+);
+
+// ---------------------------------------------------------------------------
+// Autocompletado: escribe /color:<algo> y sugiere colores con muestra en vivo
+// ---------------------------------------------------------------------------
+
+interface ColorSuggestion {
+    name: string;
+    color: GWColor;
+}
+
+/** Puntúa la coincidencia de una consulta contra un nombre (0 = no coincide). */
+function matchScore(name: string, query: string): number {
+    const n = name.toLowerCase();
+    const q = query.toLowerCase();
+    if (!q) return 1;
+    if (n === q) return 100;
+    if (n.startsWith(q)) return 80;
+    if (n.includes(q)) return 60;
+    // Subsecuencia difusa: m-e-p coincide con "mephiston".
+    let qi = 0;
+    for (let i = 0; i < n.length && qi < q.length; i++) {
+        if (n[i] === q[qi]) qi++;
+    }
+    return qi === q.length ? 30 : 0;
+}
+
+class GWColorSuggest extends EditorSuggest<ColorSuggestion> {
+    constructor(app: App) {
+        super(app);
+    }
+
+    onTrigger(cursor: EditorPosition, editor: Editor): EditorSuggestTriggerInfo | null {
+        const line = editor.getLine(cursor.line).slice(0, cursor.ch);
+        const idx = line.toLowerCase().lastIndexOf(SUGGEST_TRIGGER);
+        if (idx === -1) return null;
+
+        // Todo lo que va después del disparador es la consulta; si contiene un
+        // backtick significa que ya está cerrado y no debemos disparar.
+        const query = line.slice(idx + SUGGEST_TRIGGER.length);
+        if (query.includes('`')) return null;
+
+        return {
+            start: { line: cursor.line, ch: idx },
+            end: cursor,
+            query,
+        };
+    }
+
+    getSuggestions(context: EditorSuggestContext): ColorSuggestion[] {
+        const query = normalizeName(context.query);
+        const all: ColorSuggestion[] = Object.entries(GW_COLORS).map(([name, color]) => ({ name, color }));
+
+        return all
+            .map((s) => ({ s, score: matchScore(s.name, query) }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score || a.s.name.localeCompare(b.s.name))
+            .slice(0, 50)
+            .map((x) => x.s);
+    }
+
+    renderSuggestion(item: ColorSuggestion, el: HTMLElement): void {
+        el.addClass('gw-suggest');
+        el.appendChild(createSwatchElement(titleCase(item.name), item.color));
+    }
+
+    selectSuggestion(item: ColorSuggestion): void {
+        const context = this.context;
+        if (!context) return;
+        const insert = '`' + GW_PREFIX + titleCase(item.name) + '`';
+        context.editor.replaceRange(insert, context.start, context.end);
+        context.editor.setCursor({
+            line: context.start.line,
+            ch: context.start.ch + insert.length,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Plugin
 // ---------------------------------------------------------------------------
 
@@ -211,19 +428,23 @@ export default class GWColorsPlugin extends Plugin {
     async onload() {
         console.log('Loading GW Colors plugin');
 
-        // Render en modo Lectura: solo tocamos los `code` que empiezan por gw:
-        this.registerMarkdownPostProcessor((element) => {
-            this.processInlineCode(element);
-        });
+        // 1) Render en modo Lectura.
+        this.registerMarkdownPostProcessor((element) => this.processInlineCode(element));
 
-        // Comando: envolver la selección (o palabra) como `gw:...`
+        // 2) Render en Live Preview (mientras editas).
+        this.registerEditorExtension(gwLivePreviewExtension);
+
+        // 3) Autocompletado con /color:.
+        this.registerEditorSuggest(new GWColorSuggest(this.app));
+
+        // 4) Comando: envolver la selección (o palabra) como `gw:...`.
         this.addCommand({
             id: 'wrap-gw-color',
             name: 'Insertar color GW (envolver selección)',
             editorCallback: (editor: Editor) => this.wrapSelectionAsColor(editor),
         });
 
-        // Menú contextual del editor con la misma acción
+        // 5) Menú contextual del editor con la misma acción.
         this.registerEvent(
             this.app.workspace.on('editor-menu', (menu: Menu, editor: Editor) => {
                 if (!editor.getSelection()) return;
@@ -248,7 +469,6 @@ export default class GWColorsPlugin extends Plugin {
             editor.replaceSelection('`' + GW_PREFIX + selection.trim() + '`');
             return;
         }
-        // Sin selección: intentamos la palabra/frase bajo el cursor
         const cursor = editor.getCursor();
         const line = editor.getLine(cursor.line);
         let start = cursor.ch;
@@ -261,51 +481,16 @@ export default class GWColorsPlugin extends Plugin {
     }
 
     /**
-     * Busca elementos <code> cuyo contenido empiece por el prefijo gw: y los
-     * sustituye por un swatch enriquecido. No toca ningún otro texto.
+     * Modo Lectura: sustituye los <code> que empiezan por gw: por un swatch.
+     * No toca ningún otro texto.
      */
     private processInlineCode(root: HTMLElement) {
         const codes = root.querySelectorAll('code');
         codes.forEach((code) => {
             const text = code.textContent || '';
             if (!text.toLowerCase().startsWith(GW_PREFIX)) return;
-
-            const rawName = text.slice(GW_PREFIX.length);
-            const key = normalizeName(rawName);
-            const color = GW_COLORS[key];
-
-            const swatch = color
-                ? this.buildSwatch(rawName.trim(), color)
-                : this.buildUnknownSwatch(rawName.trim());
-
-            code.replaceWith(swatch);
+            const rawName = text.slice(GW_PREFIX.length).trim();
+            code.replaceWith(createSwatchElement(rawName, lookupColor(rawName)));
         });
-    }
-
-    /** Píldora con muestra de color, nombre, badge de gama y texto auto-contraste. */
-    private buildSwatch(displayName: string, color: GWColor): HTMLElement {
-        const textColor = contrastText(color.hex);
-
-        const pill = createSpan({ cls: 'gw-swatch' });
-        pill.style.setProperty('--gw-color', color.hex);
-        pill.style.setProperty('--gw-text', textColor);
-        pill.setAttribute('title', `${displayName.toUpperCase()}\n${RANGE_LABEL[color.range]} · ${color.hex.toUpperCase()}`);
-        pill.dataset.range = color.range;
-
-        pill.createSpan({ cls: 'gw-swatch__chip' });
-        pill.createSpan({ cls: 'gw-swatch__name', text: displayName });
-        pill.createSpan({ cls: 'gw-swatch__badge', text: RANGE_LABEL[color.range] });
-
-        return pill;
-    }
-
-    /** Muestra un color no reconocido para que el usuario detecte la errata. */
-    private buildUnknownSwatch(displayName: string): HTMLElement {
-        const pill = createSpan({ cls: 'gw-swatch gw-swatch--unknown' });
-        pill.setAttribute('title', 'Color GW no reconocido. Revisa el nombre.');
-        pill.createSpan({ cls: 'gw-swatch__chip' });
-        pill.createSpan({ cls: 'gw-swatch__name', text: displayName || '¿?' });
-        pill.createSpan({ cls: 'gw-swatch__badge', text: '?' });
-        return pill;
     }
 }

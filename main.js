@@ -28,6 +28,9 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
+var import_view = require("@codemirror/view");
+var import_state = require("@codemirror/state");
+var import_language = require("@codemirror/language");
 var RANGE_LABEL = {
   base: "Base",
   layer: "Layer",
@@ -167,8 +170,16 @@ function buildColorDatabase() {
 }
 var GW_COLORS = buildColorDatabase();
 var GW_PREFIX = "gw:";
+var SUGGEST_TRIGGER = "/color:";
 function normalizeName(raw) {
   return raw.toLowerCase().replace(/\s+/g, " ").trim();
+}
+function titleCase(name) {
+  return name.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+function lookupColor(rawName) {
+  var _a;
+  return (_a = GW_COLORS[normalizeName(rawName)]) != null ? _a : null;
 }
 function hexToRgb(hex) {
   let h = hex.replace("#", "").trim();
@@ -194,12 +205,152 @@ function contrastText(hex) {
   const lum = 0.2126 * toLinear(rgb.r) + 0.7152 * toLinear(rgb.g) + 0.0722 * toLinear(rgb.b);
   return lum > 0.4 ? "#000000" : "#ffffff";
 }
+function createSwatchElement(displayName, color) {
+  if (!color) {
+    const unknown = createSpan({ cls: "gw-swatch gw-swatch--unknown" });
+    unknown.setAttribute("title", "Color GW no reconocido. Revisa el nombre.");
+    unknown.createSpan({ cls: "gw-swatch__chip" });
+    unknown.createSpan({ cls: "gw-swatch__name", text: displayName || "\xBF?" });
+    unknown.createSpan({ cls: "gw-swatch__badge", text: "?" });
+    return unknown;
+  }
+  const textColor = contrastText(color.hex);
+  const pill = createSpan({ cls: "gw-swatch" });
+  pill.style.setProperty("--gw-color", color.hex);
+  pill.style.setProperty("--gw-text", textColor);
+  pill.setAttribute("title", `${displayName.toUpperCase()}
+${RANGE_LABEL[color.range]} \xB7 ${color.hex.toUpperCase()}`);
+  pill.dataset.range = color.range;
+  pill.createSpan({ cls: "gw-swatch__chip" });
+  pill.createSpan({ cls: "gw-swatch__name", text: displayName });
+  pill.createSpan({ cls: "gw-swatch__badge", text: RANGE_LABEL[color.range] });
+  return pill;
+}
+var SwatchWidget = class extends import_view.WidgetType {
+  constructor(displayName, color) {
+    super();
+    this.displayName = displayName;
+    this.color = color;
+  }
+  eq(other) {
+    var _a, _b, _c, _d;
+    return other.displayName === this.displayName && ((_a = other.color) == null ? void 0 : _a.hex) === ((_b = this.color) == null ? void 0 : _b.hex) && ((_c = other.color) == null ? void 0 : _c.range) === ((_d = this.color) == null ? void 0 : _d.range);
+  }
+  toDOM() {
+    return createSwatchElement(this.displayName, this.color);
+  }
+  ignoreEvent() {
+    return false;
+  }
+};
+var INLINE_GW_RE = /`(gw:[^`\n]+)`/gi;
+function buildLivePreviewDecorations(view) {
+  const builder = new import_state.RangeSetBuilder();
+  const selection = view.state.selection;
+  for (const { from, to } of view.visibleRanges) {
+    const text = view.state.doc.sliceString(from, to);
+    let match;
+    INLINE_GW_RE.lastIndex = 0;
+    while (match = INLINE_GW_RE.exec(text)) {
+      const start = from + match.index;
+      const end = start + match[0].length;
+      let isInlineCode = false;
+      (0, import_language.syntaxTree)(view.state).iterate({
+        from: start + 1,
+        to: start + 2,
+        enter: (node) => {
+          if (node.type.name.includes("inline-code"))
+            isInlineCode = true;
+        }
+      });
+      if (!isInlineCode)
+        continue;
+      const cursorInside = selection.ranges.some((r) => r.from <= end && r.to >= start);
+      if (cursorInside)
+        continue;
+      const rawName = match[1].slice(GW_PREFIX.length).trim();
+      const color = lookupColor(rawName);
+      builder.add(start, end, import_view.Decoration.replace({ widget: new SwatchWidget(rawName, color) }));
+    }
+  }
+  return builder.finish();
+}
+var gwLivePreviewExtension = import_view.ViewPlugin.fromClass(
+  class {
+    constructor(view) {
+      this.decorations = buildLivePreviewDecorations(view);
+    }
+    update(update) {
+      if (update.docChanged || update.viewportChanged || update.selectionSet) {
+        this.decorations = buildLivePreviewDecorations(update.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations }
+);
+function matchScore(name, query) {
+  const n = name.toLowerCase();
+  const q = query.toLowerCase();
+  if (!q)
+    return 1;
+  if (n === q)
+    return 100;
+  if (n.startsWith(q))
+    return 80;
+  if (n.includes(q))
+    return 60;
+  let qi = 0;
+  for (let i = 0; i < n.length && qi < q.length; i++) {
+    if (n[i] === q[qi])
+      qi++;
+  }
+  return qi === q.length ? 30 : 0;
+}
+var GWColorSuggest = class extends import_obsidian.EditorSuggest {
+  constructor(app) {
+    super(app);
+  }
+  onTrigger(cursor, editor) {
+    const line = editor.getLine(cursor.line).slice(0, cursor.ch);
+    const idx = line.toLowerCase().lastIndexOf(SUGGEST_TRIGGER);
+    if (idx === -1)
+      return null;
+    const query = line.slice(idx + SUGGEST_TRIGGER.length);
+    if (query.includes("`"))
+      return null;
+    return {
+      start: { line: cursor.line, ch: idx },
+      end: cursor,
+      query
+    };
+  }
+  getSuggestions(context) {
+    const query = normalizeName(context.query);
+    const all = Object.entries(GW_COLORS).map(([name, color]) => ({ name, color }));
+    return all.map((s) => ({ s, score: matchScore(s.name, query) })).filter((x) => x.score > 0).sort((a, b) => b.score - a.score || a.s.name.localeCompare(b.s.name)).slice(0, 50).map((x) => x.s);
+  }
+  renderSuggestion(item, el) {
+    el.addClass("gw-suggest");
+    el.appendChild(createSwatchElement(titleCase(item.name), item.color));
+  }
+  selectSuggestion(item) {
+    const context = this.context;
+    if (!context)
+      return;
+    const insert = "`" + GW_PREFIX + titleCase(item.name) + "`";
+    context.editor.replaceRange(insert, context.start, context.end);
+    context.editor.setCursor({
+      line: context.start.line,
+      ch: context.start.ch + insert.length
+    });
+  }
+};
 var GWColorsPlugin = class extends import_obsidian.Plugin {
   async onload() {
     console.log("Loading GW Colors plugin");
-    this.registerMarkdownPostProcessor((element) => {
-      this.processInlineCode(element);
-    });
+    this.registerMarkdownPostProcessor((element) => this.processInlineCode(element));
+    this.registerEditorExtension(gwLivePreviewExtension);
+    this.registerEditorSuggest(new GWColorSuggest(this.app));
     this.addCommand({
       id: "wrap-gw-color",
       name: "Insertar color GW (envolver selecci\xF3n)",
@@ -239,8 +390,8 @@ var GWColorsPlugin = class extends import_obsidian.Plugin {
     editor.replaceRange("`" + GW_PREFIX + word + "`", { line: cursor.line, ch: start }, { line: cursor.line, ch: end });
   }
   /**
-   * Busca elementos <code> cuyo contenido empiece por el prefijo gw: y los
-   * sustituye por un swatch enriquecido. No toca ningún otro texto.
+   * Modo Lectura: sustituye los <code> que empiezan por gw: por un swatch.
+   * No toca ningún otro texto.
    */
   processInlineCode(root) {
     const codes = root.querySelectorAll("code");
@@ -248,34 +399,8 @@ var GWColorsPlugin = class extends import_obsidian.Plugin {
       const text = code.textContent || "";
       if (!text.toLowerCase().startsWith(GW_PREFIX))
         return;
-      const rawName = text.slice(GW_PREFIX.length);
-      const key = normalizeName(rawName);
-      const color = GW_COLORS[key];
-      const swatch = color ? this.buildSwatch(rawName.trim(), color) : this.buildUnknownSwatch(rawName.trim());
-      code.replaceWith(swatch);
+      const rawName = text.slice(GW_PREFIX.length).trim();
+      code.replaceWith(createSwatchElement(rawName, lookupColor(rawName)));
     });
-  }
-  /** Píldora con muestra de color, nombre, badge de gama y texto auto-contraste. */
-  buildSwatch(displayName, color) {
-    const textColor = contrastText(color.hex);
-    const pill = createSpan({ cls: "gw-swatch" });
-    pill.style.setProperty("--gw-color", color.hex);
-    pill.style.setProperty("--gw-text", textColor);
-    pill.setAttribute("title", `${displayName.toUpperCase()}
-${RANGE_LABEL[color.range]} \xB7 ${color.hex.toUpperCase()}`);
-    pill.dataset.range = color.range;
-    pill.createSpan({ cls: "gw-swatch__chip" });
-    pill.createSpan({ cls: "gw-swatch__name", text: displayName });
-    pill.createSpan({ cls: "gw-swatch__badge", text: RANGE_LABEL[color.range] });
-    return pill;
-  }
-  /** Muestra un color no reconocido para que el usuario detecte la errata. */
-  buildUnknownSwatch(displayName) {
-    const pill = createSpan({ cls: "gw-swatch gw-swatch--unknown" });
-    pill.setAttribute("title", "Color GW no reconocido. Revisa el nombre.");
-    pill.createSpan({ cls: "gw-swatch__chip" });
-    pill.createSpan({ cls: "gw-swatch__name", text: displayName || "\xBF?" });
-    pill.createSpan({ cls: "gw-swatch__badge", text: "?" });
-    return pill;
   }
 };

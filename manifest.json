@@ -1,7 +1,7 @@
 {
 	"id": "gw-colors",
 	"name": "GW Colors",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"minAppVersion": "1.4.0",
 	"description": "Muestra swatches de colores de Games Workshop en tus guías de pintura de miniaturas escribiendo `gw:nombre del color`.",
 	"author": "Miguel Arnaiz",
