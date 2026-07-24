@@ -1,0 +1,67 @@
+/* GW Colors — estilos del swatch */
+
+.gw-swatch {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 1px 8px 1px 3px;
+	margin: 0 1px;
+	border-radius: 999px;
+	background-color: var(--gw-color, var(--background-secondary));
+	color: var(--gw-text, var(--text-normal));
+	font-size: 0.9em;
+	font-weight: 600;
+	line-height: 1.5;
+	vertical-align: baseline;
+	border: 1px solid rgba(0, 0, 0, 0.15);
+	white-space: nowrap;
+	cursor: default;
+}
+
+.gw-swatch__chip {
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background-color: var(--gw-color, var(--background-modifier-border));
+	border: 1px solid rgba(255, 255, 255, 0.6);
+	box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+	flex: 0 0 auto;
+}
+
+.gw-swatch__name {
+	letter-spacing: 0.01em;
+}
+
+.gw-swatch__badge {
+	font-size: 0.72em;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	padding: 1px 5px;
+	border-radius: 999px;
+	background-color: rgba(0, 0, 0, 0.22);
+	color: inherit;
+	opacity: 0.9;
+}
+
+/* Color no reconocido: se ve rayado para detectar la errata */
+.gw-swatch--unknown {
+	background-image: repeating-linear-gradient(
+		45deg,
+		var(--background-secondary),
+		var(--background-secondary) 6px,
+		var(--background-modifier-border) 6px,
+		var(--background-modifier-border) 12px
+	);
+	color: var(--text-muted);
+	border-style: dashed;
+}
+
+.gw-swatch--unknown .gw-swatch__chip {
+	background-color: var(--background-modifier-border);
+}
+
+.gw-swatch--unknown .gw-swatch__badge {
+	background-color: var(--text-error);
+	color: var(--text-on-accent, #fff);
+}
