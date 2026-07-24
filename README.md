@@ -31,7 +31,7 @@ npm install
 npm run build   # genera main.js (formato CommonJS, requerido por Obsidian)
 ```
 
-Ver [ROADMAP.md](ROADMAP.md) para el estado y las siguientes fases (render en Live Preview, autocompletado `/color:`, recetas de capas).
+Fases implementadas: render en modo Lectura y Live Preview, autocompletado `/color:`, bloque `gw-recipe` (recetas de capas) y panel "Paleta del proyecto".
 
 ## Estado
 
