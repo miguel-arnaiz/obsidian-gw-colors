@@ -535,17 +535,20 @@ function renderRecipe(recipe: Recipe, container: HTMLElement) {
     });
 }
 
+const INLINE_NAME_RE = /`gw:([^`\n]+)`/gi;
+const RECIPE_BLOCK_RE = /```+\s*gw-recipe\s*\n([\s\S]*?)```+/gi;
+
 /** Extrae todos los nombres de color usados en un markdown (inline + recetas). */
 function extractColorsFromMarkdown(md: string): string[] {
     const names: string[] = [];
 
-    const inline = /`gw:([^`\n]+)`/gi;
+    INLINE_NAME_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = inline.exec(md))) names.push(m[1].trim());
+    while ((m = INLINE_NAME_RE.exec(md))) names.push(m[1].trim());
 
-    const blocks = /```+\s*gw-recipe\s*\n([\s\S]*?)```+/gi;
+    RECIPE_BLOCK_RE.lastIndex = 0;
     let b: RegExpExecArray | null;
-    while ((b = blocks.exec(md))) {
+    while ((b = RECIPE_BLOCK_RE.exec(md))) {
         parseRecipe(b[1]).steps.forEach((s) => names.push(s.name));
     }
 
@@ -673,6 +676,8 @@ function buildLivePreviewDecorations(view: EditorView): DecorationSet {
     const builder = new RangeSetBuilder<Decoration>();
     const selection = view.state.selection;
 
+    const tree = syntaxTree(view.state);
+
     for (const { from, to } of view.visibleRanges) {
         const text = view.state.doc.sliceString(from, to);
         let match: RegExpExecArray | null;
@@ -683,7 +688,7 @@ function buildLivePreviewDecorations(view: EditorView): DecorationSet {
 
             // Confirmar que es inline code de verdad (no un bloque de código).
             let isInlineCode = false;
-            syntaxTree(view.state).iterate({
+            tree.iterate({
                 from: start + 1,
                 to: start + 2,
                 enter: (node) => {
@@ -732,6 +737,9 @@ interface ColorSuggestion {
     color: GWColor;
 }
 
+// Se calcula una sola vez: GW_COLORS no cambia en tiempo de ejecución.
+const ALL_COLOR_SUGGESTIONS: ColorSuggestion[] = Object.entries(GW_COLORS).map(([name, color]) => ({ name, color }));
+
 /** Puntúa la coincidencia de una consulta contra un nombre (0 = no coincide). */
 function matchScore(name: string, query: string): number {
     const n = name.toLowerCase();
@@ -772,9 +780,8 @@ class GWColorSuggest extends EditorSuggest<ColorSuggestion> {
 
     getSuggestions(context: EditorSuggestContext): ColorSuggestion[] {
         const query = normalizeName(context.query);
-        const all: ColorSuggestion[] = Object.entries(GW_COLORS).map(([name, color]) => ({ name, color }));
 
-        return all
+        return ALL_COLOR_SUGGESTIONS
             .map((s) => ({ s, score: matchScore(s.name, query) }))
             .filter((x) => x.score > 0)
             .sort((a, b) => b.score - a.score || a.s.name.localeCompare(b.s.name))

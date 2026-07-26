@@ -3,5 +3,6 @@ node_modules/
 *.js.map
 dist/
 
-# Documento de planificación interno, no se publica
+# Documentos internos, no se publican
 ROADMAP.md
+CLAUDE.md
